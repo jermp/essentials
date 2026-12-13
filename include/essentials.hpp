@@ -374,8 +374,10 @@ struct generic_loader {
         visit(n);
         if constexpr (is_pod<T>::value) {
             m_num_bytes_vecs_of_pods += n * sizeof(T);
-            if (is_mmap()) {
-                size_t offset = static_cast<size_t>(m_is.tellg());
+            size_t offset = is_mmap() ? static_cast<size_t>(m_is.tellg()) : 0;
+            // a view only if aligned for T, else the access via T const* is UB
+            if (is_mmap() and
+                reinterpret_cast<uintptr_t>(m_mmap_base + offset) % alignof(T) == 0) {
                 vec = owning_span<T>(reinterpret_cast<T const*>(m_mmap_base + offset), n,
                                      m_mmap_owner);
                 m_is.seekg(static_cast<std::streamoff>(offset + n * sizeof(T)));
@@ -759,6 +761,44 @@ static size_t mmap(T& data_structure, char const* filename) {
     l.set_mmap(mmap_base, file_size, mmap_owner);
     l.visit(data_structure);
 
+    return l.bytes();
+}
+
+/* A read-only std::streambuf over memory, without copying it. */
+struct memory_streambuf : std::streambuf {
+    memory_streambuf(uint8_t const* data, size_t size) {
+        char* begin = reinterpret_cast<char*>(const_cast<uint8_t*>(data));
+        setg(begin, begin, begin + size);
+    }
+
+protected:
+    pos_type seekoff(off_type off, std::ios_base::seekdir dir,
+                     std::ios_base::openmode which) override {
+        if (!(which & std::ios_base::in)) return pos_type(off_type(-1));
+        char* base = dir == std::ios_base::beg   ? eback()
+                     : dir == std::ios_base::cur ? gptr()
+                                                 : egptr();
+        if (off < eback() - base or off > egptr() - base) return pos_type(off_type(-1));
+        setg(eback(), base + off, egptr());
+        return pos_type(gptr() - eback());
+    }
+
+    pos_type seekpos(pos_type pos, std::ios_base::openmode which) override {
+        return seekoff(off_type(pos), std::ios_base::beg, which);
+    }
+};
+
+/*
+    Load from the memory image of save(), as mmap(): the vectors of pods are views into the
+    image, which must outlive data_structure. E.g. an image compiled into the program.
+*/
+template <typename T>
+static size_t load_from_memory(T& data_structure, uint8_t const* data, size_t size) {
+    memory_streambuf buffer(data, size);
+    std::istream is(&buffer);
+    generic_loader l(is);
+    l.set_mmap(data, size);
+    l.visit(data_structure);
     return l.bytes();
 }
 
